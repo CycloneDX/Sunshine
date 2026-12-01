@@ -20,6 +20,8 @@
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
 
     <script src="https://fastly.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@dagrejs/dagre@1.1.4/dist/dagre.min.js"></script>
+    <script src="./dag-chart.js"></script>
 
     <style>
 
@@ -356,14 +358,13 @@
     <br>
     <h3 class="light-text">Components chart</h3>
     <div id="chart-container" style="display: none">
-    This chart visualizes components and their dependencies, with each segment representing a single component. The chart provides a hierarchical view of the dependency structure, with relationships radiating outward from the core components.<br>
+    This chart is a directed acyclic graph (DAG) of components and their dependencies: each node is a component and each arrow points from a component to one of its dependencies. Every component appears exactly once, even if many others depend on it. Redundant arrows are hidden: if A depends on B and B depends on C, the direct arrow A to C is not drawn (the components table still lists it).<br>
     <ul>
-        <li><b>Innermost circle:</b> represents components that are independent and not dependencies for any other components.</li>
-        <li><b>Outer circles:</b> each segment represents a dependency of the corresponding segment in the circle immediately inside it. The farther a segment is from the center, the deeper the dependency level.</li>
+        <li><b>Left to right:</b> components on the left are not dependencies of any other component; the farther right a node is, the deeper it is in the dependency chain.</li>
+        <li><b>Circular dependencies:</b> if the input has any, their arrows are still drawn, but they point backwards.</li>
     </ul>
-    <i>Note: If there is only one circle, it means that no dependency relationships are defined in the input file.</i>
-    <br><br>
-    The colors of the segments indicate the vulnerability status of the components:
+    <br>
+    The colors of the nodes indicate the vulnerability status of the components:
     <ul>
         <li><b>Dark red:</b> affected by at least one critical severity vulnerability.</li>
         <li><b>Red:</b> affected by at least one high severity vulnerability.</li>
@@ -375,25 +376,39 @@
     </ul>
     The chart is interactive:  
     <ul>
-        <li><b>Hovering:</b> displays details about a component, including its name, version, and list of vulnerabilities.</li>
-        <li><b>Clicking:</b> refocuses the chart. The clicked segment becomes the center (second innermost circle), showing only that component and its dependencies. In this view, the innermost circle is always blue. Clicking the blue circle navigates back up one level in the dependency hierarchy.</li>
+        <li><b>Hovering:</b> displays details about a component, including its name, version, and list of vulnerabilities, and highlights its direct neighbors.</li>
+        <li><b>Filter box:</b> type part of a component name to show only the matching components, everything they depend on and everything that depends on them.</li>
+        <li><b>Clicking a component:</b> keeps it selected, fades everything unrelated and opens a panel with its details and links to its dependencies and dependents. Clicking an empty area unselects it.</li>
+        <li><b>Scrolling and dragging:</b> zoom and pan the chart.</li>
     </ul>
     <hr>
-    <div class="alert alert-warning" role="alert" id="sunburst-warning-too-big" style="display: none">WARNING: the chart is not displayed in interactive mode because there are too many dependency relationships. You can still explore components and relationships in the components table.</div>
-    <div class="alert alert-danger" role="alert" id="sunburst-danger-too-big" style="display: none">WARNING: the chart is not displayed because there are too many dependency relationships. You can still explore components and relationships in the components table.</div>
-    <div class="form-check" id="sunburst-selector-all">
+    <div class="form-check">
       <input class="form-check-input" type="radio" name="showComponentsSwitch" id="allComponents" value="allComponents" checked onchange="handleShowComponentsSwitchChange(this)">
       <label class="form-check-label" for="allComponents">
         Show all components
       </label>
     </div>
-    <div class="form-check" id="sunburst-selector-vulnerable">
+    <div class="form-check">
       <input class="form-check-input" type="radio" name="showComponentsSwitch" id="vulnerableComponents" value="vulnerableComponents" onchange="handleShowComponentsSwitchChange(this)">
       <label class="form-check-label" for="vulnerableComponents">
         Show only components with direct or transitive vulnerabilities
       </label>
     </div>
     <hr>
+    <div id="dag-legend" class="small mb-2"></div>
+    <div class="mb-2">
+      <input type="search" id="dag-filter" class="form-control" list="dag-filter-options" placeholder="Filter by component name: shows only it, its dependencies and what depends on it" oninput="applyDagFilter()">
+      <datalist id="dag-filter-options"></datalist>
+      <select id="dag-filter-scope" class="form-select mt-1" onchange="applyDagFilter()">
+        <option value="both">Show dependencies and dependents</option>
+        <option value="dependencies">Show only what it depends on (dependencies)</option>
+        <option value="dependents">Show only what depends on it (dependents)</option>
+      </select>
+      <div class="form-check mt-1">
+        <input class="form-check-input" type="checkbox" id="dag-group" checked onchange="toggleDagGrouping()">
+        <label class="form-check-label" for="dag-group">Group components that have exactly the same dependencies and dependents</label>
+      </div>
+    </div>
     <div id="chart-container-inner" style="display: block"></div>
     <div id="chart-container-only-vulnerable-inner" style="display: none"></div>
     </div>
@@ -424,12 +439,6 @@
         <li><b>Green:</b>informational.</li> 
     </ul>
     <br>
-    The "Depth" column indicates a component's position in the dependency graph:
-    <ul>
-        <li>A <b>"root"</b> value means it is a root component, meaning it resides in the innermost circle of the chart.</li>
-        <li>An <b>integer</b> value represents the component's depth level within the dependency chain.</li>
-    </ul>
-    <i>Note: since a single component may be a dependency for multiple components in different places in the dependency graph, it may be associated with multiple depths. Also, please note that when there are too many dependency relationships, the 'Depth' field may be missing for some components.</i>
     <hr><br>
         <div id="table-container-inner">
             <table id="components-table" class="table table-striped table-bordered" style="width:100%"></table>
@@ -530,46 +539,7 @@
             }
         }
 
-        var myChart;
-
-        function renderChart(data, chartId) {
-            var dom = document.getElementById(chartId);
-            myChart = echarts.init(dom, null, {
-              renderer: 'canvas',
-              useDirtyRect: false
-            });
-            var app = {};
-
-            var option;
-
-            option = {
-              tooltip: {
-                    formatter: function(params) {
-                        return `${params.name}`;
-                    },
-                },
-              series: {
-                radius: ['15%', '100%'],
-                type: 'sunburst',
-                sort: undefined,
-                emphasis: {
-                  focus: 'ancestor'
-                },
-                data: data,
-                label: {
-                  rotate: 'radial',
-                  show: false
-                },
-                levels: []
-              }
-            };
-
-            if (option && typeof option === 'object') {
-              myChart.setOption(option);
-            }
-
-            window.addEventListener('resize', myChart.resize);
-        }
+        var DAG_ELEMENTS_LIMIT;
 
         async function loadPyodideAndRun() {
             if (!pyodideInstance) {
@@ -626,10 +596,6 @@
         }
 
         function resetShowComponentsSwitch() {
-            hideDiv("sunburst-warning-too-big");
-            hideDiv("sunburst-danger-too-big");
-            showDiv("sunburst-selector-all");
-            showDiv("sunburst-selector-vulnerable");
 
             var allComponents = document.getElementById('allComponents');
             var vulnerableComponents = document.getElementById('vulnerableComponents');
@@ -949,67 +915,6 @@
             }
         }
 
-        function countSegments(node) {
-          let count = 1;
-          if (node.children) {
-            node.children.forEach(child => {
-              count += countSegments(child);
-            });
-          }
-          return count;
-        }
-
-
-        function turnChartIntoImageIfTooManySegments() {
-            var chartContainerInnerDiv = document.getElementById("chart-container-inner");
-            var echartsInstance = echarts.getInstanceByDom(chartContainerInnerDiv);
-            var echartsInstanceData = echartsInstance.getOption().series[0].data;
-            let totalSegments = echartsInstanceData.reduce((sum, node) => sum + countSegments(node), 0);
-
-            if (totalSegments > 10000) {
-                var chartContainerInnerDivOnlyVuln = document.getElementById("chart-container-only-vulnerable-inner");
-                echarts.getInstanceByDom(chartContainerInnerDivOnlyVuln).dispose();
-                hideDiv("chart-container-only-vulnerable-inner");
-
-                showDiv("sunburst-warning-too-big");
-
-                hideDiv("sunburst-selector-all");
-                hideDiv("sunburst-selector-vulnerable");
-
-                chartContainerInnerDiv.style.display = "block";
-                chartContainerInnerDiv.style.height = '90vh';
-                echartsInstance.resize();
-
-                var imgData = echartsInstance.getDataURL({
-                  type: 'png',
-                  pixelRatio: 2, // Adjust as needed for resolution
-                  backgroundColor: '#fff' // Optional: set background color
-                });
-                echartsInstance.dispose();
-                
-                var img = document.createElement('img');
-                img.src = imgData;
-                img.style.width = '100%';
-                img.style.height = 'auto';
-
-                chartContainerInnerDiv.innerHTML = '';
-                chartContainerInnerDiv.appendChild(img);
-                chartContainerInnerDiv.style.height = 'auto';
-            }
-        }
-
-        function showWarningIfChartWasNotCreated() {
-            var chartContainerInnerDivOnlyVuln = document.getElementById("chart-container-only-vulnerable-inner");
-            hideDiv("chart-container-only-vulnerable-inner");
-            hideDiv("chart-container-inner")
-
-            showDiv("sunburst-danger-too-big");
-
-            hideDiv("sunburst-selector-all");
-            hideDiv("sunburst-selector-vulnerable");
-        }
-
-
         async function loadAndRunScript(data, fromPermalink) {
             await loadPyodideAndRun();
 
@@ -1042,18 +947,14 @@
                 var result = await pyodideInstance.runPythonAsync(pythonScript);
                 writeToLog("Execution complete!");
 
-                document.getElementById("chart-container-inner").style.height = '90vh';
-            
+                DAG_ELEMENTS_LIMIT = pyodideInstance.globals.get('DAG_ELEMENTS_LIMIT');
                 let echartData = pyodideInstance.globals.get('OUTPUT_CHART_DATA');
-                writeToLog("Building chart...");
+                let echartDataVulnerableComponents = pyodideInstance.globals.get('OUTPUT_CHART_DATA_VULNERABLE_COMPONENTS');
+                writeToLog("Building charts...");
                 hideDiv("chart-container-placeholder");
                 showDiv("chart-container");
-                renderChart(JSON.parse(echartData), 'chart-container-inner');
-                writeToLog("Chart built!");
-                let echartDataVulnerableComponents = pyodideInstance.globals.get('OUTPUT_CHART_DATA_VULNERABLE_COMPONENTS');
-                writeToLog("Building chart with only vulnerable components...");
-                renderChart(JSON.parse(echartDataVulnerableComponents), 'chart-container-only-vulnerable-inner');
-                writeToLog("Chart built!");
+                initDagCharts(JSON.parse(echartData), JSON.parse(echartDataVulnerableComponents));
+                writeToLog("Charts built!");
                 resetShowComponentsSwitch();
                 let componentsTableContent = pyodideInstance.globals.get('OUTPUT_COMPONENTS_TABLE_DATA');
                 writeToLog("Building components table...");
@@ -1068,17 +969,10 @@
                 renderTable(metadataTableContent, "info-table", "info-table-container", "info-table-container-placeholder", null);
                 writeToLog("Summary table built!");
 
-                let chartWasCreated = pyodideInstance.globals.get('CHART_WAS_CREATED');
-
-                if (!chartWasCreated) {
-                    showWarningIfChartWasNotCreated();
-                }
-
                 /*if (fromPermalink == false) {
                     writeToLog("Building permalink...");
                     await compressAndEncode(data);
                 }*/
-                turnChartIntoImageIfTooManySegments();
                 document.getElementById('terminal-output').innerText = "System ready. Click RUN to query data.";
                 enableDiv("sql-badge");
 
@@ -1105,7 +999,7 @@
                     <div class="row">
                         <div>Here you can query your SBOM using SQL. The available tables and columns are the same shown in the UI, which means they are:
                             <ul>
-                                <li style="margin-top: 10px; margin-bottom: 10px;">Components:<br><span class="badge border border-dark text-dark">Component</span> <span class="badge border border-dark text-dark">Depth</span> <span class="badge border border-dark text-dark">Depends on</span> <span class="badge border border-dark text-dark">Dependency of</span> <span class="badge border border-dark text-dark">Direct vulnerabilities</span> <span class="badge border border-dark text-dark">Transitive vulnerabilities</span> <span class="badge border border-dark text-dark">License</span></li>
+                                <li style="margin-top: 10px; margin-bottom: 10px;">Components:<br><span class="badge border border-dark text-dark">Component</span> <span class="badge border border-dark text-dark">Depends on</span> <span class="badge border border-dark text-dark">Dependency of</span> <span class="badge border border-dark text-dark">Direct vulnerabilities</span> <span class="badge border border-dark text-dark">Transitive vulnerabilities</span> <span class="badge border border-dark text-dark">License</span></li>
                                 <li>Vulnerabilities:<br><span class="badge border border-dark text-dark">Vulnerability</span> <span class="badge border border-dark text-dark">Severity</span> <span class="badge border border-dark text-dark">Score</span> <span class="badge border border-dark text-dark">Vector </span> <span class="badge border border-dark text-dark">EPSS</span> <span class="badge border border-dark text-dark">CISA KEV Date</span> <span class="badge border border-dark text-dark">Directly vulnerable components</span> <span class="badge border border-dark text-dark">Transitively vulnerable components</span><br><i style="font-size: 10pt;">Note: "EPSS" and "CISA KEV Date" columns are available only if "Enrich data with EPSS and CISA KEV" is selected in settings.</li>
                             </ul>
                         </div>

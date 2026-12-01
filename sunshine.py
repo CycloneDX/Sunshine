@@ -25,6 +25,7 @@ import argparse
 import os
 import html
 import copy
+import math
 import re
 if __name__ != "__web__":
     import requests
@@ -83,6 +84,10 @@ STYLES = {"critical": CRITICAL_STYLE,
 REMAINING_WEB_LOGS = 200
 
 
+# Above this many nodes plus arrows the chart asks for confirmation before drawing
+DAG_ELEMENTS_LIMIT = 1000
+
+
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -104,6 +109,7 @@ HTML_TEMPLATE = """
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
 
     <script src="https://fastly.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@dagrejs/dagre@1.1.4/dist/dagre.min.js"></script>
     <style>
         body {
             margin: 20px;
@@ -308,14 +314,13 @@ HTML_TEMPLATE = """
     <br><br>
     <h3  class="light-text">Components chart</h3>
     <div id="chart-container">
-    This chart visualizes components and their dependencies, with each segment representing a single component. The chart provides a hierarchical view of the dependency structure, with relationships radiating outward from the core components.<br>
+    This chart is a directed acyclic graph (DAG) of components and their dependencies: each node is a component and each arrow points from a component to one of its dependencies. Every component appears exactly once, even if many others depend on it. Redundant arrows are hidden: if A depends on B and B depends on C, the direct arrow A to C is not drawn (the components table still lists it).<br>
     <ul>
-        <li><b>Innermost circle:</b> represents components that are independent and not dependencies for any other components.</li>
-        <li><b>Outer circles:</b> each segment represents a dependency of the corresponding segment in the circle immediately inside it. The farther a segment is from the center, the deeper the dependency level.</li>
+        <li><b>Left to right:</b> components on the left are not dependencies of any other component; the farther right a node is, the deeper it is in the dependency chain.</li>
+        <li><b>Circular dependencies:</b> if the input has any, their arrows are still drawn, but they point backwards.</li>
     </ul>
-    <i>Note: If there is only one circle, it means that no dependency relationships are defined in the input file.</i>
-    <br><br>
-    The colors of the segments indicate the vulnerability status of the components:
+    <br>
+    The colors of the nodes indicate the vulnerability status of the components:
     <ul>
         <li><b>Dark red:</b> affected by at least one critical severity vulnerability.</li>
         <li><b>Red:</b> affected by at least one high severity vulnerability.</li>
@@ -327,23 +332,39 @@ HTML_TEMPLATE = """
     </ul>
     The chart is interactive:  
     <ul>
-        <li><b>Hovering:</b> displays details about a component, including its name, version, and list of vulnerabilities.</li>
-        <li><b>Clicking:</b> refocuses the chart. The clicked segment becomes the center (second innermost circle), showing only that component and its dependencies. In this view, the innermost circle is always blue. Clicking the blue circle navigates back up one level in the dependency hierarchy.</li>
+        <li><b>Hovering:</b> displays details about a component, including its name, version, and list of vulnerabilities, and highlights its direct neighbors.</li>
+        <li><b>Filter box:</b> type part of a component name to show only the matching components, everything they depend on and everything that depends on them.</li>
+        <li><b>Clicking a component:</b> keeps it selected, fades everything unrelated and opens a panel with its details and links to its dependencies and dependents. Clicking an empty area unselects it.</li>
+        <li><b>Scrolling and dragging:</b> zoom and pan the chart.</li>
     </ul>
     <hr>
-    <div class="form-check" id="sunburst-selector-all">
+    <div class="form-check">
       <input class="form-check-input" type="radio" name="showComponentsSwitch" id="allComponents" value="allComponents" checked onchange="handleShowComponentsSwitchChange(this)">
       <label class="form-check-label" for="allComponents">
         Show all components
       </label>
     </div>
-    <div class="form-check" id="sunburst-selector-vulnerable">
+    <div class="form-check">
       <input class="form-check-input" type="radio" name="showComponentsSwitch" id="vulnerableComponents" value="vulnerableComponents" onchange="handleShowComponentsSwitchChange(this)">
       <label class="form-check-label" for="vulnerableComponents">
         Show only components with direct or transitive vulnerabilities
       </label>
     </div>
     <hr>
+    <div id="dag-legend" class="small mb-2"></div>
+    <div class="mb-2">
+      <input type="search" id="dag-filter" class="form-control" list="dag-filter-options" placeholder="Filter by component name: shows only it, its dependencies and what depends on it" oninput="applyDagFilter()">
+      <datalist id="dag-filter-options"></datalist>
+      <select id="dag-filter-scope" class="form-select mt-1" onchange="applyDagFilter()">
+        <option value="both">Show dependencies and dependents</option>
+        <option value="dependencies">Show only what it depends on (dependencies)</option>
+        <option value="dependents">Show only what depends on it (dependents)</option>
+      </select>
+      <div class="form-check mt-1">
+        <input class="form-check-input" type="checkbox" id="dag-group" checked onchange="toggleDagGrouping()">
+        <label class="form-check-label" for="dag-group">Group components that have exactly the same dependencies and dependents</label>
+      </div>
+    </div>
     <div id="chart-container-inner" style="display: block"></div>
     <div id="chart-container-only-vulnerable-inner" style="display: none"></div>
     </div>
@@ -371,12 +392,6 @@ HTML_TEMPLATE = """
             <li><b>Green:</b>informational.</li> 
         </ul>
         <br>
-        The "Depth" column indicates a component's position in the dependency graph:
-        <ul>
-            <li>A <b>"root"</b> value means it is a root component, meaning it resides in the innermost circle of the chart.</li>
-            <li>An <b>integer</b> value represents the component's depth level within the dependency chain.</li>
-        </ul>
-        <i>Note: since a single component may be a dependency for multiple components in different places in the dependency graph, it may be associated with multiple depths. Also, please note that when there are too many dependency relationships, the 'Depth' field may be missing for some components.</i>
         <hr><br>
             <div id="table-container-inner">
                 <table id="components-table" class="table table-striped table-bordered" style="width:100%"><COMPONENTS_TABLE_HERE></table>
@@ -446,85 +461,12 @@ HTML_TEMPLATE = """
             }
         }
 
-        var dom = document.getElementById('chart-container-inner');
-        var myChart = echarts.init(dom, null, {
-          renderer: 'canvas',
-          useDirtyRect: false
-        });
-        var app = {};
-
-        var option;
-
-        const data = <CHART_DATA_HERE>;
-
-        option = {
-          tooltip: {
-                formatter: function(params) {
-                    return `${params.name}`;
-                },
-            },
-          series: {
-            radius: ['15%', '100%'],
-            type: 'sunburst',
-            sort: undefined,
-            emphasis: {
-              focus: 'ancestor'
-            },
-            data: data,
-            label: {
-              rotate: 'radial',
-              show: false
-            },
-            levels: []
-          }
-        };
-
-        if (option && typeof option === 'object') {
-          myChart.setOption(option);
-        }
-
-        window.addEventListener('resize', myChart.resize);
-
-        var domVuln = document.getElementById('chart-container-only-vulnerable-inner');
-        var myChartVuln = echarts.init(domVuln, null, {
-          renderer: 'canvas',
-          useDirtyRect: false
-        });
-
-        var optionVuln;
-
-        const dataVuln = <CHART_DATA_VULN_HERE>;
-
-        optionVuln = {
-          tooltip: {
-                formatter: function(params) {
-                    return `${params.name}`;
-                },
-            },
-          series: {
-            radius: ['15%', '100%'],
-            type: 'sunburst',
-            sort: undefined,
-            emphasis: {
-              focus: 'ancestor'
-            },
-            data: dataVuln,
-            label: {
-              rotate: 'radial',
-              show: false
-            },
-            levels: []
-          }
-        };
-
-        if (optionVuln && typeof optionVuln === 'object') {
-          myChartVuln.setOption(optionVuln);
-        }
-
-        window.addEventListener('resize', myChartVuln.resize);
+        const DAG_ELEMENTS_LIMIT = <DAG_ELEMENTS_LIMIT_HERE>;
+        <DAG_CHART_JS_HERE>
+        initDagCharts(<CHART_DATA_HERE>, <CHART_DATA_VULN_HERE>);
 
         let table = $('#components-table').DataTable({
-            "order": [[ 1, "asc" ]],
+            "order": [[ 0, "asc" ]],
             pageLength: 10,
             dom: 'Blfrtip',
             lengthMenu: [
@@ -647,72 +589,6 @@ HTML_TEMPLATE = """
             vulnerabilitiesTable.column(columnIndex).search(this.value).draw();
         });
 
-        function countSegments(node) {
-          let count = 1;
-          if (node.children) {
-            node.children.forEach(child => {
-              count += countSegments(child);
-            });
-          }
-          return count;
-        }
-
-
-        function turnChartIntoImageIfTooManySegments(chartContainerId) {
-            var chartContainerInnerDiv = document.getElementById(chartContainerId);
-            var echartsInstance = echarts.getInstanceByDom(chartContainerInnerDiv);
-            var echartsInstanceData = echartsInstance.getOption().series[0].data;
-            let totalSegments = echartsInstanceData.reduce((sum, node) => sum + countSegments(node), 0);
-
-            if (totalSegments > 10000) {
-                var chartContainerInnerDivOnlyVuln = document.getElementById("chart-container-only-vulnerable-inner");
-                echarts.getInstanceByDom(chartContainerInnerDivOnlyVuln).dispose();
-                chartContainerInnerDivOnlyVuln.remove();
-
-                document.getElementById("sunburst-selector-all").innerHTML = '<div class="alert alert-warning" role="alert">WARNING: the chart is not displayed in interactive mode because there are too many dependency relationships. You can still explore components and relationships in the components table.</div>';
-                document.getElementById("sunburst-selector-vulnerable").remove();
-
-                chartContainerInnerDiv.style.display = "block";
-                echartsInstance.resize();
-
-                var imgData = echartsInstance.getDataURL({
-                  type: 'png',
-                  pixelRatio: 2, // Adjust as needed for resolution
-                  backgroundColor: '#fff' // Optional: set background color
-                });
-
-                echartsInstance.dispose();
-                
-                var img = document.createElement('img');
-                img.src = imgData;
-                img.style.width = '100%';
-                img.style.height = 'auto';
-
-                chartContainerInnerDiv.innerHTML = '';
-                chartContainerInnerDiv.appendChild(img);
-                chartContainerInnerDiv.style.height = 'auto';
-            }
-        }
-
-        function showWarningIfChartWasNotCreated(chartContainerId) {
-            var chartContainerInnerDiv = document.getElementById(chartContainerId);
-
-            var chartContainerInnerDivOnlyVuln = document.getElementById("chart-container-only-vulnerable-inner");
-            echarts.getInstanceByDom(chartContainerInnerDivOnlyVuln).dispose();
-            chartContainerInnerDivOnlyVuln.remove();
-
-            document.getElementById("sunburst-selector-all").innerHTML = '<div class="alert alert-danger" role="alert">WARNING: the chart is not displayed because there are too many dependency relationships. You can still explore components and relationships in the components table.</div>';
-            document.getElementById("sunburst-selector-vulnerable").remove();
-
-            chartContainerInnerDiv.style.display = "block";
-
-            chartContainerInnerDiv.innerHTML = '';
-            chartContainerInnerDiv.style.height = 'auto';
-        }
-
-        turnChartIntoImageIfTooManySegments("chart-container-inner");
-        <SHOW_WARNING_IF_CHART_WAS_NOT_CREATED>
-
 
       </script>
       <br><br>
@@ -757,6 +633,7 @@ def create_fake_component(bom_ref):
 
 def create_base_component(component):
     new_component = {"name": component["name"].strip(),
+                     "purl": component.get("purl", ""),
                      "version": component["version"].strip() if "version" in component else "-",
                      "type": component["type"].strip() if "type" in component else "-",
                      "license": parse_licenses(component),
@@ -1516,122 +1393,124 @@ def add_transitive_vulnerabilities_to_component(component, vulnerabilities):
             component["transitive_vulnerabilities"].append(vulnerability)
 
 
-def format_dependency_chain(parents_branch, depends_on):
-    parents_branch.append(depends_on)
-    return " --> ".join(parents_branch)
+DAG_GROUP_MIN_SIZE = 5
 
 
-class ChildrenGatherer:
+def build_dag_data(components):
+    refs = list(components)
+    index = {ref: i for i, ref in enumerate(refs)}
+    full_edges = {(index[ref], index[child]) for ref, component in components.items() for child in component["depends_on"] if child in index}
 
-    def __init__(self):
-        self.segments_count = 0
-        self.SEGMENTS_THRESHOLD = 100000
+    # components with exactly the same parents and children are collapsed into one expandable group node
+    parents = [set() for _ in refs]
+    children = [set() for _ in refs]
+    for source, target in full_edges:
+        children[source].add(target)
+        parents[target].add(source)
+    twins = {}
+    for i in range(len(refs)):
+        twins.setdefault((frozenset(parents[i]), frozenset(children[i])), []).append(i)
+    items = []
+    item_of = {}
+    for members in twins.values():
+        groups = [members] if len(members) >= DAG_GROUP_MIN_SIZE else [[m] for m in members]
+        for group in groups:
+            for member in group:
+                item_of[member] = len(items)
+            items.append(group)
 
-    def get_children(self, components, component, parents):
-        
-        children = []
-        value = 0
-        has_vulnerable_children_or_is_vulnerable = False
-        if len(component["vulnerabilities"]) > 0:
-            has_vulnerable_children_or_is_vulnerable = True
-        for depends_on in component["depends_on"]:
-            parents_branch = copy.deepcopy(parents)
-            child_name = prepare_chart_element_name(components[depends_on])
-            child_component = components[depends_on]
-            child_component["visited"] = True
-            if "depth" not in child_component:
-                child_component["depth"] = set()
-            child_component["depth"].add(len(parents_branch))
-            if depends_on not in parents_branch:  # this is done to avoid infinite recursion in case of circular dependencies
-                parents_branch.append(depends_on)
-                child_children, children_value, has_vulnerable_children_or_is_vulnerable = self.get_children(components, child_component, parents_branch)
+    edges = {(item_of[source], item_of[target]) for source, target in full_edges if item_of[source] != item_of[target]}
+    adjacency = [[] for _ in items]
+    for source, target in sorted(edges):
+        adjacency[source].append(target)
 
-                self.segments_count += len(child_children)
-
-                if self.segments_count > self.SEGMENTS_THRESHOLD:
-                    raise Exception("Reached segments threshold")
-                
-                if len(child_component["vulnerabilities"]) > 0 or child_component["has_transitive_vulnerabilities"] is True or has_vulnerable_children_or_is_vulnerable is True:
-                    component["has_transitive_vulnerabilities"] = True
-                    add_transitive_vulnerabilities_to_component(component, child_component["vulnerabilities"])
-                    add_transitive_vulnerabilities_to_component(component, child_component["transitive_vulnerabilities"])
-                    has_vulnerable_children_or_is_vulnerable = True
-
-                value += children_value
-                
-                children.append({"name": child_name,
-                                 "children": child_children,
-                                 "value": children_value,
-                                 "itemStyle": determine_style(child_component)
-                                 })
-            else:
-                custom_print(f"WARNING: component with bom-ref '{depends_on}' may be a circular dependency. Dependency chain: {format_dependency_chain(parents_branch, depends_on)}")
-                value += 1
-                for child_depends_on in child_component["depends_on"]:
-                    child_depends_on = components[child_depends_on]
-                    if len(child_depends_on["vulnerabilities"]) > 0 or child_depends_on["has_transitive_vulnerabilities"] is True:
-                        child_component["has_transitive_vulnerabilities"] = True
-                        add_transitive_vulnerabilities_to_component(child_component, child_depends_on["vulnerabilities"])
-                        add_transitive_vulnerabilities_to_component(child_component, child_depends_on["transitive_vulnerabilities"])
-                    
-
-                children.append({"name": child_name,
-                                 "children": [],
-                                 "value": 1,
-                                 "itemStyle": determine_style(child_component)
-                                 })
-
-        if value == 0:
-            value = 1
-
-        return children, value, has_vulnerable_children_or_is_vulnerable
-
-
-def add_root_component(components, component, data, bom_ref):
-    component["visited"] = True
-
-    if "depth" not in component:
-        component["depth"] = set()
-    component["depth"].add(-1)
-
-    parents = [bom_ref]
-    root_name = prepare_chart_element_name(component)
-
-    children_gatherer = ChildrenGatherer()
-    root_children, root_value, has_vulnerable_children_or_is_vulnerable = children_gatherer.get_children(components, component, parents)
-
-    if has_vulnerable_children_or_is_vulnerable is True:
-        component["has_transitive_vulnerabilities"] = True
-        for depends_on in component["depends_on"]:
-            child = components[depends_on]
-            add_transitive_vulnerabilities_to_component(component, child["vulnerabilities"])
-            add_transitive_vulnerabilities_to_component(component, child["transitive_vulnerabilities"])
-
-    new_element = {"name": root_name,
-                   "children": root_children,
-                   "value": root_value,
-                   "itemStyle": determine_style(component)
-                   }
-    data.append(new_element)
-
-
-def build_echarts_data(components):
-    data = []
-
-    for bom_ref, component in components.items():
-        if len(component["dependency_of"]) != 0:
+    # find back edges (circular dependencies) so they are ignored by the transitive reduction
+    back_edges = set()
+    color = [0] * len(items)
+    for start in range(len(items)):
+        if color[start]:
             continue
+        color[start] = 1
+        stack = [(start, iter(adjacency[start]))]
+        while stack:
+            node, node_children = stack[-1]
+            for child in node_children:
+                if color[child] == 1:
+                    back_edges.add((node, child))
+                elif color[child] == 0:
+                    color[child] = 1
+                    stack.append((child, iter(adjacency[child])))
+                    break
+            else:
+                color[node] = 2
+                stack.pop()
 
-        add_root_component(components, component, data, bom_ref)
+    children_of = [[] for _ in items]
+    pending = [0] * len(items)
+    for source, target in sorted(edges):
+        if (source, target) not in back_edges:
+            children_of[source].append(target)
+            pending[target] += 1
+    queue = [i for i, count in enumerate(pending) if count == 0]
+    topological_order = []
+    while queue:
+        node = queue.pop()
+        topological_order.append(node)
+        for child in children_of[node]:
+            pending[child] -= 1
+            if pending[child] == 0:
+                queue.append(child)
 
-    return data
+    # transitive reduction: drop A -> C when A reaches C through another dependency, it does not change reachability
+    reachable = [0] * len(items)
+    redundant = set()
+    for node in reversed(topological_order):
+        via_children = 0
+        for child in children_of[node]:
+            via_children |= reachable[child]
+        for child in children_of[node]:
+            if via_children >> child & 1:
+                redundant.add((node, child))
+            reachable[node] |= 1 << child
+        reachable[node] |= via_children
+    edges = sorted(edge for edge in edges if edge not in redundant)
 
+    dependents = [0] * len(items)
+    for _, target in edges:
+        dependents[target] += 1
 
-def double_check_if_all_components_were_taken_into_account(components, echart_data):
-    # this should happen only for circular dependencies
-    for bom_ref, component in components.items():
-        if component["visited"] is False:
-            add_root_component(components, component, echart_data, bom_ref)
+    def describe(component):
+        match = re.match(r"pkg:([^/]+)/", component.get("purl") or "")
+        return {"label": component["name"] if component["version"] == "-" else f'{component["name"]} {component["version"]}',
+                "tip": prepare_chart_element_name(component),
+                "eco": match.group(1) if match else "other",
+                "itemStyle": determine_style(component),
+                "clean": component["max_vulnerability_severity"] == "clean" and component["has_transitive_vulnerabilities"] is not True}
+
+    nodes_data = []
+    for i, members in enumerate(items):
+        node = {"name": str(i), "dependents": dependents[i]}
+        if len(members) == 1:
+            node.update(describe(components[refs[members[0]]]))
+            node["size"] = 6 + 3 * math.log2(1 + dependents[i])
+        else:
+            described = sorted((describe(components[refs[m]]) for m in members), key=lambda d: d["label"])
+            names = [components[refs[m]]["name"] for m in members]
+            prefix = os.path.commonprefix(names).rstrip("-_./@ ")
+            eco = max((d["eco"] for d in described), key=[d["eco"] for d in described].count)
+            label = f"{prefix}* ({len(members)})" if len(prefix) >= 3 else f"{len(members)} {eco} components"
+            worst = max(members, key=lambda m: (VALID_SEVERITIES.get(components[refs[m]]["max_vulnerability_severity"], -1), components[refs[m]]["has_transitive_vulnerabilities"]))
+            worst = describe(components[refs[worst]])
+            node.update({"label": label,
+                         "tip": f"<b>{html.escape(label)}</b><br>Click to expand",
+                         "eco": eco,
+                         "itemStyle": worst["itemStyle"],
+                         "clean": all(d["clean"] for d in described),
+                         "size": 10 + 3 * math.log2(1 + dependents[i] + len(members)),
+                         "members": described})
+        nodes_data.append(node)
+    links_data = [{"source": str(source), "target": str(target)} for source, target in edges]
+    return {"nodes": nodes_data, "links": links_data}
 
 
 def component_badge_for_table(component):
@@ -1694,7 +1573,6 @@ def build_components_table_content(components):
     rows = ["""<thead>
         <tr>
             <th>Component</th>
-            <th>Depth</th>
             <th>Depends on</th>
             <th>Dependency of</th>
             <th>Direct <br>vulnerabilities</th>
@@ -1703,7 +1581,6 @@ def build_components_table_content(components):
         </tr>
         <tr>
             <th><input type="text" placeholder="Search Component" class="form-control search-in-table-comp"></th>
-            <th><input type="text" placeholder="Search Depth" class="form-control search-in-table-comp"></th>
             <th><input type="text" placeholder="Search Depends on" class="form-control search-in-table-comp"></th>
             <th><input type="text" placeholder="Search Dependency of" class="form-control search-in-table-comp"></th>
             <th><input type="text" placeholder="Search Direct vulnerabilities" class="form-control search-in-table-comp"></th>
@@ -1716,17 +1593,6 @@ def build_components_table_content(components):
         new_row = "<tr>"
 
         new_row += "<td>" + component_badge_for_table(component) + "</td>"
-
-        if "depth" in component:
-            depths_strings = []
-            for depth_level in sorted(component["depth"]):
-                if depth_level == -1:
-                    depths_strings.append("root")
-                else:
-                    depths_strings.append(f"{depth_level}")
-            new_row += "<td>" + ", ".join(depths_strings) + "</td>"
-        else:
-            new_row += "<td>-</td>"
 
         if len(component["depends_on"]) == 0:
             new_row += "<td>-</td>"
@@ -2071,6 +1937,7 @@ def get_only_vulnerable_components(components):
             continue  # component is not vulnerable in any way
         
         vulnerable_component = {"name": component["name"],
+                                "purl": component.get("purl", ""),
                                 "version": component["version"],
                                 "type": component["type"],
                                 "license": copy.deepcopy(component["license"]),
@@ -2221,7 +2088,12 @@ def augment_components_data(components):
         previous_total_transitive_vulnerabilities = total_transitive_vulnerabilities
 
 
-def main_cli(input_file_path, output_file_path, enrich_cves, segment_limit, only_in_cisa_kev, only_critical_severity, only_high_severity_or_above, only_medium_severity_or_above, only_low_severity_or_above, min_cvss, min_epss):
+def read_dag_chart_js():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dag-chart.js"), encoding="utf-8") as js_file:
+        return js_file.read()
+
+
+def main_cli(input_file_path, output_file_path, enrich_cves, draw_limit, only_in_cisa_kev, only_critical_severity, only_high_severity_or_above, only_medium_severity_or_above, only_low_severity_or_above, min_cvss, min_epss):
     if not os.path.exists(input_file_path):
         custom_print(f"File does not exist: '{input_file_path}'")
         exit()
@@ -2234,30 +2106,12 @@ def main_cli(input_file_path, output_file_path, enrich_cves, segment_limit, only
 
     de_duplicate_labels(components)
 
-    create_with_charts = True
-
-    # chart with all components
-    try:
-        echart_data_all_components = build_echarts_data(components)
-    except Exception as e:
-        if str(e) == "Reached segments threshold":
-            custom_print("Too many dependency relationships, I will generate tables without charts.")
-            create_with_charts = False
-        else:
-            raise e
-
-    if create_with_charts is True:
-        double_check_if_all_components_were_taken_into_account(components, echart_data_all_components)
-    else:
-        augment_components_data(components)
+    augment_components_data(components)
 
     vulnerabilities, counter_critical, counter_high, counter_medium, counter_low, counter_info = parse_vulnerabilities(components, enrich_cves)
 
-    if create_with_charts is True:
-        # chart with only vulnerable components
-        vulnerable_components = get_only_vulnerable_components(components)
-        echart_data_vulnerable_components = build_echarts_data(vulnerable_components)
-        double_check_if_all_components_were_taken_into_account(vulnerable_components, echart_data_vulnerable_components)
+    chart_data_all_components = build_dag_data(components)
+    chart_data_vulnerable_components = build_dag_data(get_only_vulnerable_components(components))
 
     components_table_content = build_components_table_content(components)
     vulnerabilities_table_content, max_epss, kev_counter = build_vulnerabilities_table_content(vulnerabilities, components, enrich_cves)
@@ -2265,17 +2119,10 @@ def main_cli(input_file_path, output_file_path, enrich_cves, segment_limit, only
 
     html_content = HTML_TEMPLATE
 
-    if segment_limit is False:
-        html_content = html_content.replace('turnChartIntoImageIfTooManySegments("chart-container-inner");', "")
-    
-    if create_with_charts is True:
-        html_content = html_content.replace("<CHART_DATA_HERE>", json.dumps(echart_data_all_components, indent=2))
-        html_content = html_content.replace("<CHART_DATA_VULN_HERE>", json.dumps(echart_data_vulnerable_components, indent=2))
-        html_content = html_content.replace("<SHOW_WARNING_IF_CHART_WAS_NOT_CREATED>", '');
-    else:
-        html_content = html_content.replace("<CHART_DATA_HERE>", "[]")
-        html_content = html_content.replace("<CHART_DATA_VULN_HERE>", "[]")
-        html_content = html_content.replace("<SHOW_WARNING_IF_CHART_WAS_NOT_CREATED>", 'showWarningIfChartWasNotCreated("chart-container-inner");');
+    html_content = html_content.replace("<DAG_CHART_JS_HERE>", read_dag_chart_js())
+    html_content = html_content.replace("<DAG_ELEMENTS_LIMIT_HERE>", str(DAG_ELEMENTS_LIMIT if draw_limit else "Infinity"))
+    html_content = html_content.replace("<CHART_DATA_HERE>", json.dumps(chart_data_all_components))
+    html_content = html_content.replace("<CHART_DATA_VULN_HERE>", json.dumps(chart_data_vulnerable_components))
 
     html_content = html_content.replace("<FILE_NAME_HERE>", html.escape(os.path.basename(input_file_path)))
     html_content = html_content.replace("<COMPONENTS_TABLE_HERE>", components_table_content)
@@ -2295,41 +2142,18 @@ def main_web(input_string, enrich_cves, only_in_cisa_kev, only_critical_severity
 
     de_duplicate_labels(components)
 
-    create_with_charts = True
-
-    # chart with all components
-    try:
-        echart_data_all_components = build_echarts_data(components)
-    except Exception as e:
-        if str(e) == "Reached segments threshold":
-            custom_print("Too many dependency relationships, I will generate tables without charts.")
-            create_with_charts = False
-        else:
-            raise e
-
-    if create_with_charts is True:
-        double_check_if_all_components_were_taken_into_account(components, echart_data_all_components)
-        echart_data_all_components = json.dumps(echart_data_all_components, indent=2)
-    else:
-        augment_components_data(components)
-        echart_data_all_components = "[]"
+    augment_components_data(components)
 
     vulnerabilities, counter_critical, counter_high, counter_medium, counter_low, counter_info = parse_vulnerabilities(components, enrich_cves)
 
-    if create_with_charts is True:
-        # chart with only vulnerable components
-        vulnerable_components = get_only_vulnerable_components(components)
-        echart_data_vulnerable_components = build_echarts_data(vulnerable_components)
-        double_check_if_all_components_were_taken_into_account(vulnerable_components, echart_data_vulnerable_components)
-        echart_data_vulnerable_components = json.dumps(echart_data_vulnerable_components, indent=2)
-    else:
-        echart_data_vulnerable_components = "[]"
+    echart_data_all_components = json.dumps(build_dag_data(components))
+    echart_data_vulnerable_components = json.dumps(build_dag_data(get_only_vulnerable_components(components)))
 
     components_table_content = build_components_table_content(components)
     vulnerabilities_table_content, max_epss, kev_counter = build_vulnerabilities_table_content(vulnerabilities, components, enrich_cves)
     metadata_table_content = build_metadata_table_content(metadata_info, counter_critical, counter_high, counter_medium, counter_low, counter_info, components, enrich_cves, max_epss, kev_counter)
     
-    return echart_data_all_components, echart_data_vulnerable_components, components_table_content, metadata_table_content, vulnerabilities_table_content, create_with_charts
+    return echart_data_all_components, echart_data_vulnerable_components, components_table_content, metadata_table_content, vulnerabilities_table_content
 
 
 if __name__ == "__main__":
@@ -2338,6 +2162,7 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", help="path of output HTML file")
 
     parser.add_argument("-e", "--enrich", help="enrich CVEs with EPSS and CISA KEV", action="store_true")
+    parser.add_argument("-n", "--no-limit", help="always draw the chart, even when it is very big (otherwise a button asks for confirmation first)", action="store_true")
     parser.add_argument("-k", "--only-in-cisa-kev", help="show only vulnerabilities in CISA KEV", action="store_true")
 
     parser.add_argument("-cs", "--only-critical-severity", help="show only vulnerabilities with critical severity", action="store_true")
@@ -2349,7 +2174,6 @@ if __name__ == "__main__":
 
     parser.add_argument("-p", "--min-epss", help="show only vulnerabilities with EPSS equal to or greater than the selected value, which can be in rage 0.00-1.00")
 
-    parser.add_argument("-n", "--no-segment-limit", help="prevent the automatic conversion of charts with many segments into still images", action="store_true")
 
     parser.add_argument("-nl", "--no-logo", help="prevent the display of the banner logo on startup", action="store_true")
 
@@ -2371,10 +2195,11 @@ if __name__ == "__main__":
     output_file_path = args.output
 
     enrich_cves = False
+    draw_limit = not args.no_limit
+
     if args.enrich:
         enrich_cves = True
 
-    segment_limit = not args.no_segment_limit
 
     only_in_cisa_kev = False
     if args.only_in_cisa_kev:
@@ -2427,7 +2252,7 @@ if __name__ == "__main__":
     if enrich_cves is False and min_epss > 0.00:
         custom_print("Argument '--min-epss' can be used only in conjunction with '--enrich' argument")
 
-    main_cli(input_file_path, output_file_path, enrich_cves, segment_limit, only_in_cisa_kev, only_critical_severity, only_high_severity_or_above, only_medium_severity_or_above, only_low_severity_or_above, min_cvss, min_epss)
+    main_cli(input_file_path, output_file_path, enrich_cves, draw_limit, only_in_cisa_kev, only_critical_severity, only_high_severity_or_above, only_medium_severity_or_above, only_low_severity_or_above, min_cvss, min_epss)
 
 
 
@@ -2443,11 +2268,10 @@ if __name__ == "__web__":
     min_epss = MIN_EPSS
 
 
-    echart_data_all_components, echart_data_vulnerable_components, components_table_content, metadata_table_content, vulnerabilities_table_content, chart_was_created = main_web(input_data, do_enrichment, only_in_cisa_kev, only_critical_severity, only_high_severity_or_above, only_medium_severity_or_above, only_low_severity_or_above, min_cvss, min_epss)
+    echart_data_all_components, echart_data_vulnerable_components, components_table_content, metadata_table_content, vulnerabilities_table_content = main_web(input_data, do_enrichment, only_in_cisa_kev, only_critical_severity, only_high_severity_or_above, only_medium_severity_or_above, only_low_severity_or_above, min_cvss, min_epss)
     OUTPUT_CHART_DATA = echart_data_all_components
     OUTPUT_CHART_DATA_VULNERABLE_COMPONENTS = echart_data_vulnerable_components
     OUTPUT_COMPONENTS_TABLE_DATA = components_table_content
     OUTPUT_METADATA_TABLE_DATA = metadata_table_content
     OUTPUT_VULNERABILITIES_TABLE_DATA = vulnerabilities_table_content
-    CHART_WAS_CREATED = chart_was_created
 
